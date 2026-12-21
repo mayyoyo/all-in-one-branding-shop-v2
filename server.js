@@ -753,6 +753,77 @@ app.get('/api/health', (_req, res) => {
 });
 
 // =====================================================
+// ADMIN-ONLY GMAIL SMTP TEST
+// Sends one test email to the business inbox only.
+// Does not access or modify customer orders.
+// =====================================================
+
+let smtpTestSent = false;
+let smtpTestInProgress = false;
+
+app.post('/api/admin/test-email', async (req, res) => {
+  const expected = process.env.ADMIN_TOKEN;
+  const auth = String(req.headers.authorization || '')
+    .replace(/^Bearer\s+/i, '');
+
+  if (!expected || !safeEqual(auth, expected)) {
+    return res.status(401).json({
+      error: 'Unauthorized. Please sign in again.'
+    });
+  }
+
+  if (smtpTestSent || smtpTestInProgress) {
+    return res.status(409).json({
+      error: 'The SMTP test email has already been sent or is currently in progress.'
+    });
+  }
+
+  if (!process.env.EMAIL_USER || !process.env.EMAIL_PASS) {
+    return res.status(503).json({
+      error: 'Gmail SMTP credentials are not configured.'
+    });
+  }
+  smtpTestInProgress = true;
+
+  const transporter = nodemailer.createTransport({
+    host: process.env.EMAIL_HOST || 'smtp.gmail.com',
+    port: Number(process.env.EMAIL_PORT || 465),
+    secure: String(process.env.EMAIL_SECURE || 'true').toLowerCase() === 'true',
+    auth: {
+      user: process.env.EMAIL_USER,
+      pass: process.env.EMAIL_PASS
+    }
+  });
+
+  try {
+    await transporter.verify();
+
+    await transporter.sendMail({
+      from: process.env.EMAIL_USER,
+      to: 'allinonebrandingshop@gmail.com',
+      subject: 'All-in-One Branding Shop — Render Gmail SMTP Test',
+      text: 'Success! Gmail SMTP is working from the deployed Render server.'
+    });
+
+    smtpTestSent = true;
+
+    return res.json({
+      ok: true,
+      message: 'Test email sent to the business inbox.'
+    });
+  } catch (error) {
+    console.error('Admin SMTP test failed:', error.message);
+
+    return res.status(502).json({
+      error: 'SMTP test failed. Check the Render server logs.'
+    });
+  } finally {
+    smtpTestInProgress = false;
+    transporter.close();
+  }
+});
+
+// =====================================================
 // CREATE STRIPE CHECKOUT SESSION
 // =====================================================
 
