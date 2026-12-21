@@ -11,6 +11,7 @@ const multer = require('multer');
 const cors = require('cors');
 const Stripe = require('stripe');
 const Database = require('better-sqlite3');
+const nodemailer = require('nodemailer');
 
 const app = express();
 const PORT = Number(process.env.PORT || 5000);
@@ -259,12 +260,15 @@ const escapeHtml = value =>
 // CUSTOMER ORDER EMAIL
 // =====================================================
 
-async function sendPaidOrderEmail(orderId) {
-  if (!process.env.RESEND_API_KEY || !process.env.EMAIL_FROM) return;
 
+async function sendPaidOrderEmail(orderId) {
   const row = db.prepare('SELECT * FROM orders WHERE id=?').get(orderId);
 
   if (!row || row.email_sent_at || row.payment_status !== 'paid') return;
+
+  if (!process.env.EMAIL_USER || !process.env.EMAIL_PASS) {
+    throw new Error('Gmail SMTP configuration is incomplete.');
+  }
 
   const data = JSON.parse(row.items_json);
 
@@ -311,28 +315,34 @@ async function sendPaidOrderEmail(orderId) {
     <p>Questions? Reply to this email or contact allinonebrandingshop@gmail.com.</p>
   `;
 
-  const payload = {
-    from: process.env.EMAIL_FROM,
-    to: [row.customer_email],
+  const transporter = nodemailer.createTransport({
+    host: process.env.EMAIL_HOST || 'smtp.gmail.com',
+    port: Number(process.env.EMAIL_PORT || 465),
+    secure: String(process.env.EMAIL_SECURE || 'true').toLowerCase() === 'true',
+    auth: {
+      user: process.env.EMAIL_USER,
+      pass: process.env.EMAIL_PASS
+    }
+  });
+
+  const mailOptions = {
+    from: process.env.EMAIL_USER,
+    to: row.customer_email,
     subject: `Order ${row.id} confirmed — All-in-One Branding Shop`,
     html
   };
 
-  if (process.env.ORDER_NOTIFICATION_EMAIL) {
-    payload.bcc = [process.env.ORDER_NOTIFICATION_EMAIL];
+  if (
+    process.env.EMAIL_TO &&
+    process.env.EMAIL_TO.toLowerCase() !== String(row.customer_email).toLowerCase()
+  ) {
+    mailOptions.bcc = process.env.EMAIL_TO;
   }
 
-  const response = await fetch('https://api.resend.com/emails', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${process.env.RESEND_API_KEY}`,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify(payload)
-  });
-
-  if (!response.ok) {
-    throw new Error(`Order email could not be sent (${response.status}).`);
+  try {
+    await transporter.sendMail(mailOptions);
+  } finally {
+    transporter.close();
   }
 
   db.prepare(`
@@ -341,6 +351,7 @@ async function sendPaidOrderEmail(orderId) {
     WHERE id=? AND email_sent_at IS NULL
   `).run(new Date().toISOString(), orderId);
 }
+
 
 // =====================================================
 // SERVER-SIDE PRICE CALCULATION
