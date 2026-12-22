@@ -11,7 +11,7 @@ const multer = require('multer');
 const cors = require('cors');
 const Stripe = require('stripe');
 const Database = require('better-sqlite3');
-const nodemailer = require('nodemailer');
+
 
 const app = express();
 const PORT = Number(process.env.PORT || 5000);
@@ -266,8 +266,12 @@ async function sendPaidOrderEmail(orderId) {
 
   if (!row || row.email_sent_at || row.payment_status !== 'paid') return;
 
-  if (!process.env.EMAIL_USER || !process.env.EMAIL_PASS) {
-    throw new Error('Gmail SMTP configuration is incomplete.');
+  if (
+    !process.env.RESEND_API_KEY ||
+    !process.env.EMAIL_FROM ||
+    !process.env.EMAIL_TO
+  ) {
+    throw new Error('Resend email configuration is incomplete.');
   }
 
   const data = JSON.parse(row.items_json);
@@ -312,37 +316,39 @@ async function sendPaidOrderEmail(orderId) {
     </p>
     <h3>Delivery</h3>
     <p>${escapeHtml(row.delivery_method || 'not-applicable')}<br>${address}</p>
-    <p>Questions? Reply to this email or contact allinonebrandingshop@gmail.com.</p>
+    <p>Questions? Reply to this email or contact ${escapeHtml(process.env.EMAIL_TO)}.</p>
   `;
 
-  const transporter = nodemailer.createTransport({
-    host: process.env.EMAIL_HOST || 'smtp.gmail.com',
-    port: Number(process.env.EMAIL_PORT || 465),
-    secure: String(process.env.EMAIL_SECURE || 'true').toLowerCase() === 'true',
-    auth: {
-      user: process.env.EMAIL_USER,
-      pass: process.env.EMAIL_PASS
-    }
-  });
-
-  const mailOptions = {
-    from: process.env.EMAIL_USER,
-    to: row.customer_email,
+  const email = {
+    from: process.env.EMAIL_FROM,
+    to: [row.customer_email],
+    reply_to: process.env.EMAIL_TO,
     subject: `Order ${row.id} confirmed — All-in-One Branding Shop`,
     html
   };
 
   if (
-    process.env.EMAIL_TO &&
-    process.env.EMAIL_TO.toLowerCase() !== String(row.customer_email).toLowerCase()
+    process.env.EMAIL_TO.toLowerCase() !==
+    String(row.customer_email).toLowerCase()
   ) {
-    mailOptions.bcc = process.env.EMAIL_TO;
+    email.bcc = [process.env.EMAIL_TO];
   }
 
-  try {
-    await transporter.sendMail(mailOptions);
-  } finally {
-    transporter.close();
+  const response = await fetch('https://api.resend.com/emails', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${process.env.RESEND_API_KEY}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify(email)
+  });
+
+  const result = await response.json();
+
+  if (!response.ok) {
+    throw new Error(
+      `Resend email failed: ${result.message || response.statusText}`
+    );
   }
 
   db.prepare(`
@@ -351,7 +357,6 @@ async function sendPaidOrderEmail(orderId) {
     WHERE id=? AND email_sent_at IS NULL
   `).run(new Date().toISOString(), orderId);
 }
-
 
 // =====================================================
 // SERVER-SIDE PRICE CALCULATION
@@ -758,8 +763,8 @@ app.get('/api/health', (_req, res) => {
 // Does not access or modify customer orders.
 // =====================================================
 
-let smtpTestSent = false;
-let smtpTestInProgress = false;
+let resendTestSent = false;
+let resendTestInProgress = false;
 
 app.post('/api/admin/test-email', async (req, res) => {
   const expected = process.env.ADMIN_TOKEN;
@@ -772,57 +777,62 @@ app.post('/api/admin/test-email', async (req, res) => {
     });
   }
 
-  if (smtpTestSent || smtpTestInProgress) {
+  if (resendTestSent || resendTestInProgress) {
     return res.status(409).json({
-      error: 'The SMTP test email has already been sent or is currently in progress.'
+      error: 'The Resend test email has already been sent or is currently in progress.'
     });
   }
 
-  if (!process.env.EMAIL_USER || !process.env.EMAIL_PASS) {
+  if (
+    !process.env.RESEND_API_KEY ||
+    !process.env.EMAIL_FROM ||
+    !process.env.EMAIL_TO
+  ) {
     return res.status(503).json({
-      error: 'Gmail SMTP credentials are not configured.'
+      error: 'Resend email configuration is incomplete.'
     });
   }
-  smtpTestInProgress = true;
 
-  const transporter = nodemailer.createTransport({
-    host: process.env.EMAIL_HOST || 'smtp.gmail.com',
-    port: Number(process.env.EMAIL_PORT || 465),
-    secure: String(process.env.EMAIL_SECURE || 'true').toLowerCase() === 'true',
-    auth: {
-      user: process.env.EMAIL_USER,
-      pass: process.env.EMAIL_PASS
-    }
-  });
+  resendTestInProgress = true;
 
   try {
-    await transporter.verify();
-
-    await transporter.sendMail({
-      from: process.env.EMAIL_USER,
-      to: 'allinonebrandingshop@gmail.com',
-      subject: 'All-in-One Branding Shop — Render Gmail SMTP Test',
-      text: 'Success! Gmail SMTP is working from the deployed Render server.'
+    const response = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${process.env.RESEND_API_KEY}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        from: process.env.EMAIL_FROM,
+        to: [process.env.EMAIL_TO],
+        reply_to: process.env.EMAIL_TO,
+        subject: 'All-in-One Branding Shop — Resend Email Test',
+        text: 'Success! Resend email delivery is working from the deployed Render server.'
+      })
     });
 
-    smtpTestSent = true;
+    const result = await response.json();
+
+    if (!response.ok) {
+      throw new Error(result.message || response.statusText);
+    }
+
+    resendTestSent = true;
 
     return res.json({
       ok: true,
-      message: 'Test email sent to the business inbox.'
+      message: 'Resend test email accepted. Check your business inbox.'
     });
   } catch (error) {
-    console.error('Admin SMTP test failed:', error.message);
+    console.error('Admin Resend test failed:', error.message);
 
     return res.status(502).json({
-      error: 'SMTP test failed. Check the Render server logs.'
+      error: 'Resend test failed. Check the Render server logs.'
     });
   } finally {
-    smtpTestInProgress = false;
-    transporter.close();
+    resendTestInProgress = false;
   }
 });
-
 // =====================================================
 // CREATE STRIPE CHECKOUT SESSION
 // =====================================================
